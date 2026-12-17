@@ -34,7 +34,6 @@ One *Run All* does the whole release:
 - *Settings → Accelerator*: **GPU T4 x2** or **T4** (one GPU is used). *Internet*: **on**.
 - *Add-ons → Secrets*:
   - `HF_TOKEN`: a Hugging Face token with **write** access (required).
-  - `GITHUB_TOKEN`: a GitHub token that can read the private repo (or attach the code as a Kaggle dataset instead).
   - `HF_READ_TOKEN` (optional): a read-only token for the private Space to download the model. Without it, the
     Space gets `HF_TOKEN`.
   - `DATABASE_URL` (optional): a Postgres URL (Neon, Supabase) so the Space keeps saved stories across restarts.
@@ -67,7 +66,7 @@ url = '{REPO}'.replace('https://', f'https://x-access-token:{{gh}}@') if gh else
 r = subprocess.run(['git', 'clone', '-q', '--depth', '1', url, CODE], capture_output=True, text=True)
 if r.returncode != 0:  # no token or no internet: use the code attached as a Kaggle dataset
     found = [p for p in glob.glob('/kaggle/input/**/story_engine.py', recursive=True)]
-    assert found, 'Add GITHUB_TOKEN as a secret, or attach the interactive-pal code as a dataset.'
+    assert found, 'Turn Internet on, or attach the interactive-pal code as a dataset.'
     shutil.copytree(os.path.dirname(found[0]), CODE, dirs_exist_ok=True)
 os.chdir(CODE); sys.path.insert(0, CODE)
 print('code at', CODE)

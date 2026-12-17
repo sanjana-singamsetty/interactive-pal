@@ -251,7 +251,7 @@ Hugging Face, all from one Kaggle *Run All* of `notebooks/interactive-pal-kaggle
    - `<user>/interactive-pal-data`: train and validation data with a card
    - `<user>/interactive-pal`: a Docker Space running llama.cpp server and this app on free CPU (`space/`)
 
-Kaggle secrets: `HF_TOKEN` (write, required), `GITHUB_TOKEN` (to clone this private repo), optional
+Kaggle secrets: `HF_TOKEN` (write, required), optional
 `HF_READ_TOKEN` (for the private Space to download the model) and `DATABASE_URL`.
 
 Use the released model on your Mac with Ollama: `ollama run hf.co/<user>/interactive-pal-9b:Q4_K_M`, then set
