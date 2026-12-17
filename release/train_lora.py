@@ -9,10 +9,10 @@ What it does:
 2. Trains a LoRA adapter on the replies only (`train_on_responses_only`), so it learns the app's
    formats and limits without learning to write the reader's lines.
 3. Scores the validation set before and after. The validation loss must go down; if it doesn't,
-   the run stops with exit code 2 and nothing is published (the Ghost Job Detector's first run
+   the run stops with exit code 10 and nothing is published (the Ghost Job Detector's first run
    collapsed silently, so this is checked, not assumed).
 4. Runs the evaluation harness (evals/harness.py) on the base and the fine-tuned model with the same
-   seeded scenarios. If the fine-tuned model steers away from limits 10+ points less often, it stops (exit 3).
+   seeded scenarios. If the fine-tuned model steers away from limits 10+ points less often, it stops (exit 11).
 5. Writes a few sample replies, then saves the adapter and a merged Q4_K_M GGUF.
 
 Outputs in --out: lora/ (adapter), gguf/*.gguf, metrics.json, eval_results.json, eval_runs/.
@@ -29,6 +29,8 @@ import time
 from pathlib import Path
 
 # The app's prompts are Qwen chat turns. The trainer only learns the text after this marker.
+# Exit codes the Kaggle notebook reads. Not 1 or 2: Python and argparse use those for crashes and bad arguments.
+EXIT_NO_LEARNING, EXIT_LIMITS_WORSE = 10, 11
 USER_MARK, ASSISTANT_MARK = "<|im_start|>user\n", "<|im_start|>assistant\n"
 
 
@@ -172,10 +174,10 @@ def main() -> None:
     print(json.dumps({k: v for k, v in metrics.items() if k != "samples"}, indent=2))
 
     if not after < before:
-        raise SystemExit(2)  # didn't learn: stop before anything is exported or published
+        raise SystemExit(EXIT_NO_LEARNING)  # didn't learn: stop before anything is exported or published
     if len(rounds) == 2 and rounds[1].get("limits", 1) < rounds[0].get("limits", 0) - 0.1:
         print("Fine-tuned model steers away from limits much less often than the base model. Not exporting.")
-        raise SystemExit(3)
+        raise SystemExit(EXIT_LIMITS_WORSE)
 
     shutil.rmtree(os.path.join(args.out, "checkpoints"), ignore_errors=True)  # free disk for the merge
     model.save_pretrained(os.path.join(args.out, "lora"))

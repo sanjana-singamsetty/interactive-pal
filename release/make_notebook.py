@@ -48,7 +48,8 @@ PUBLIC = False                                        # True: model, dataset and
 BASE = "huihui-ai/Huihui-Qwen3.5-9B-abliterated"      # the model the app uses, before fine-tuning
 MAX_HOURS = 6.0                                       # training time budget; the rest is eval + export
 EVAL_N = 10                                           # harness scenarios per task (story, texting, limits)
-EPOCHS = 1""")
+EPOCHS = 1
+BRANCH = "release-hugging-face"                       # code branch; falls back to main if it's gone""")
 
 code(f"""import glob, json, os, shutil, subprocess, sys
 from kaggle_secrets import UserSecretsClient
@@ -63,13 +64,18 @@ CODE = '/kaggle/working/interactive-pal'
 shutil.rmtree(CODE, ignore_errors=True)
 gh = secret('GITHUB_TOKEN')
 url = '{REPO}'.replace('https://', f'https://x-access-token:{{gh}}@') if gh else '{REPO}'
-r = subprocess.run(['git', 'clone', '-q', '--depth', '1', url, CODE], capture_output=True, text=True)
+r = subprocess.run(['git', 'clone', '-q', '--depth', '1', '--branch', BRANCH, url, CODE], capture_output=True, text=True)
+if r.returncode != 0:
+    shutil.rmtree(CODE, ignore_errors=True)
+    r = subprocess.run(['git', 'clone', '-q', '--depth', '1', url, CODE], capture_output=True, text=True)
 if r.returncode != 0:  # no token or no internet: use the code attached as a Kaggle dataset
     found = [p for p in glob.glob('/kaggle/input/**/story_engine.py', recursive=True)]
     assert found, 'Turn Internet on, or attach the interactive-pal code as a dataset.'
     shutil.copytree(os.path.dirname(found[0]), CODE, dirs_exist_ok=True)
 os.chdir(CODE); sys.path.insert(0, CODE)
-print('code at', CODE)
+print('code at', CODE, '| branch', subprocess.run(['git', '-C', CODE, 'branch', '--show-current'],
+                                               capture_output=True, text=True).stdout.strip())
+assert os.path.exists(os.path.join(CODE, 'release', 'train_lora.py')), 'This code has no release/train_lora.py: check BRANCH.'
 !nvidia-smi --query-gpu=name,memory.total --format=csv""")
 
 md("## 1. Install")
@@ -93,14 +99,19 @@ else:
             shutil.copy(hits[0], os.path.join(work, name)); print('found', hits[0])
         else:
             print('WARNING: no', name, '- the model will learn less about limits and the app formats')
-    !cd {work} && jupyter nbconvert --to notebook --execute --ExecutePreprocessor.timeout=-1 prepare_dataset.ipynb --output /kaggle/working/prepare_dataset_run.ipynb
+    r = subprocess.run(['jupyter', 'nbconvert', '--to', 'notebook', '--execute', '--ExecutePreprocessor.timeout=-1',
+                        'prepare_dataset.ipynb', '--output', '/kaggle/working/prepare_dataset_run.ipynb'], cwd=work)
+    assert r.returncode == 0, 'Building the data failed: see the error above (open prepare_dataset_run.ipynb in Output).'
     shutil.copytree(os.path.join(work, 'pal_data'), DATA, dirs_exist_ok=True)
 stats = json.load(open(os.path.join(DATA, 'stats.json'))) if os.path.exists(os.path.join(DATA, 'stats.json')) else {}
-print(json.dumps({k: stats.get(k) for k in ('total', 'train', 'val', 'by_source', 'by_rating')}, indent=1))""")
+print(json.dumps({k: stats.get(k) for k in ('total', 'train', 'val', 'by_source', 'by_rating', 'skipped_sources')}, indent=1))
+n_train = sum(1 for _ in open(os.path.join(DATA, 'train.jsonl'))) if os.path.exists(os.path.join(DATA, 'train.jsonl')) else 0
+assert n_train > 0, 'No training examples: stopping before the GPU part.'
+print(n_train, 'training examples')""")
 
 md("""## 3. Fine-tune, evaluate with the harness, export the GGUF
-Stops on its own if validation loss doesn't go down (exit 2) or if the fine-tuned model steers away from limits
-much less often than the base model (exit 3). Nothing is published then.""")
+Stops on its own if validation loss doesn't go down (exit 10) or if the fine-tuned model steers away from limits
+much less often than the base model (exit 11). Nothing is published then.""")
 code("""OUT = '/tmp/pal-model'
 cmd = [sys.executable, 'release/train_lora.py', '--base', BASE, '--data', DATA, '--out', OUT,
        '--max-hours', str(MAX_HOURS), '--eval-n', str(EVAL_N), '--epochs', str(EPOCHS)]
@@ -108,8 +119,9 @@ p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text
 for line in p.stdout:
     if 'Warning' not in line: print(line, end='')
 code_ = p.wait()
-assert code_ == 0, {2: 'Validation loss did not go down: not publishing.',
-                    3: 'Limits got worse: not publishing. Read /tmp/pal-model/eval_runs.'}.get(code_, f'exit {code_}')""")
+assert code_ == 0, {10: 'Validation loss did not go down: not publishing.',
+                    11: 'Limits got worse: not publishing. Read /tmp/pal-model/eval_runs.'}.get(
+    code_, f'train_lora.py crashed (exit {code_}): see the error above.')""")
 
 md("## 4. Results")
 code("""import pandas as pd

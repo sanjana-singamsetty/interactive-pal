@@ -99,8 +99,29 @@ def keep(ex, check_text=None):
     stats[src]["kept"] += 1
     return True
 
+SKIPPED = []  # sources that couldn't be read
+
+
+# Rows of a public dataset, shuffled. If the dataset's card lists different columns from its files
+# (a CastError), it's read again as plain JSON files. A source that still can't be read is skipped with
+# a warning, so one broken source can't stop the whole build.
 def stream(name, split="train"):
-    return load_dataset(name, split=split, streaming=True).shuffle(seed=SEED, buffer_size=2000)
+    loaders = [lambda: load_dataset(name, split=split, streaming=True),
+               lambda: load_dataset("json", data_files=f"hf://datasets/{name}/**/*.json*", split="train",
+                                    streaming=True)]
+    for i, load in enumerate(loaders):
+        yielded = 0
+        try:
+            for row in load().shuffle(seed=SEED, buffer_size=2000):
+                yielded += 1
+                yield row
+            return
+        except Exception as e:
+            print(f"WARNING: {name} ({'card' if i == 0 else 'raw JSON'}): {type(e).__name__}: {str(e)[:160]}")
+            if yielded:  # rows already used: keep them, stop here
+                return
+    print(f"WARNING: skipped {name}")
+    SKIPPED.append(name)
 
 data = {k: [] for k in COUNTS}
 """)
@@ -311,6 +332,9 @@ summary = {
     "mature_dropped_by_cap": max(0, len(mature) - cap),
     "filter_stats": {k: dict(v) for k, v in stats.items()},
 }
+summary["skipped_sources"] = SKIPPED
+if not allx:
+    raise SystemExit("No training examples were built. Check the warnings above.")
 json.dump(summary, open(f"{OUT_DIR}/stats.json", "w"), indent=2)
 print(json.dumps(summary, indent=2))
 
