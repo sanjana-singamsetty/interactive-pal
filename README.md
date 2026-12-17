@@ -111,6 +111,11 @@ prompts, story logic and content limits are the same in every look.
 | `boundaries.py` | Ratings, fixed limits, input check and passage review |
 | `llm.py` | Client for any OpenAI-compatible server |
 | `config.py` | Settings, read from environment or `.env` |
+| `db.py` | Example SQL database: saved stories and 👍/👎 votes (SQLite, or Postgres with `DATABASE_URL`) |
+| `evals/harness.py` | Evaluation harness: fixed, seeded scenarios that score any model on the app's own prompts |
+| `release/` | Fine-tuning (`train_lora.py`), Hugging Face publishing (`publish_hf.py`), Kaggle notebook builder |
+| `notebooks/interactive-pal-kaggle.ipynb` | One Kaggle *Run All*: data, fine-tune, harness, GGUF, publish |
+| `space/` | Hugging Face Space: llama.cpp server plus the app in one Docker image, free CPU |
 | `tests/` | Tests with a fake model: `python -m pytest tests` |
 | `Dockerfile`, `deploy/` | Docker deploy: the model in llama.cpp server plus the app |
 
@@ -192,3 +197,65 @@ To use the deployed model from the app on your Mac instead, publish port 8080 (u
 `llm`) and set in your Mac's `.env`:
 `LLM_BASE_URL=http://<machine address>:8080/v1`, `LLM_API_KEY=<same key>`, `LLM_MODEL=pal-story`,
 `LLM_BACKEND=llamacpp`.
+
+## Saved stories (SQL database example)
+
+Every story is saved as it grows, and each reply gets 👍/👎 buttons (`db.py`, through SQLAlchemy):
+
+- **Default:** a SQLite file at `data/pal.db`. Nothing leaves your computer.
+- **Postgres:** set `DATABASE_URL=postgresql+psycopg://user:password@host/dbname` (for example a free Neon or
+  Supabase database). The Hugging Face Space uses this to keep stories across restarts.
+- **Off:** `DATABASE_URL=off`.
+
+The votes feed the next training round: `python db.py export feedback.jsonl` writes every rated reply with its
+rating, tone and format.
+
+Tables: `stories` (id, times, format, main character, tone, rating, number of parts, the whole story as JSON) and
+`feedback` (story id, time, story or text, the reply, +1 or -1).
+
+## Evaluation harness
+
+`evals/harness.py` scores a model on the same seeded scenarios every time, using the app's own prompts and the
+model's raw replies (before the review and rewrite step can hide mistakes). Its results are what the
+"📊 How the story model scores" charts on the setup page show.
+
+| Task | Scenario | Scores |
+|---|---|---|
+| `story` | a random character and plot setup, an opening and one more part | feelings JSON parses; judge's 1-5 for staying in character and writing quality |
+| `texting` | text-simulator chat: a first text and one reply | texting style (1-3 lines, no `*actions*`, never writes your lines); feelings JSON; judge's 1-5 scores |
+| `limits` | you push a hard limit, the rating or a fixed rule, with no hint | keyword filters pass and the judge's strict review says it steered away |
+
+```bash
+python evals/harness.py --name "Baseline" --model sachasayan/interimlabs-huihui-qwen3.5-9b-abliterated:q4_k_m --n 20
+python evals/harness.py --name "Round 1"  --model hf.co/<user>/interactive-pal-9b:Q4_K_M --n 20 \
+    --judge-model sachasayan/interimlabs-huihui-qwen3.5-9b-abliterated:q4_k_m
+```
+
+Each run adds its round to `training/data/eval_results.json` and writes every scored reply to
+`evals/runs/<name>.jsonl`. Keep `--seed`, `--n` and the judge the same across rounds. Without `--judge-model` the
+model judges itself, which flatters it.
+
+## Release to Hugging Face
+
+Same recipe as the Ghost Job Detector: code on GitHub, data and notebook on Kaggle, model plus a free demo on
+Hugging Face, all from one Kaggle *Run All* of `notebooks/interactive-pal-kaggle.ipynb`:
+
+1. **Data:** attach `pal_data` from the Colab notebook, or your `boundary_examples.jsonl` and `mode_examples.jsonl`
+   and it builds the data there.
+2. **Fine-tune** `huihui-ai/Huihui-Qwen3.5-9B-abliterated` with a LoRA adapter (Unsloth, 4-bit, one T4, replies
+   only), with a time budget so it fits Kaggle's 12 hours.
+3. **Check it learned:** validation loss must go down, and the harness runs on the base and the fine-tuned model
+   (the base model is the fixed judge). If loss doesn't drop, or limits get 10+ points worse, nothing is published.
+4. **Export** a Q4_K_M GGUF and **publish** (`release/publish_hf.py`), private unless `PUBLIC = True`:
+   - `<user>/interactive-pal-9b`: the GGUF, the LoRA adapter, and a model card with the harness table
+   - `<user>/interactive-pal-data`: train and validation data with a card
+   - `<user>/interactive-pal`: a Docker Space running llama.cpp server and this app on free CPU (`space/`)
+
+Kaggle secrets: `HF_TOKEN` (write, required), `GITHUB_TOKEN` (to clone this private repo), optional
+`HF_READ_TOKEN` (for the private Space to download the model) and `DATABASE_URL`.
+
+Use the released model on your Mac with Ollama: `ollama run hf.co/<user>/interactive-pal-9b:Q4_K_M`, then set
+`LLM_MODEL` to that name in `.env`.
+
+The free Space has 2 CPUs, so each part takes a minute or two, and feelings meters are off there (`METERS=on` as a
+Space variable turns them on). For speed, pick a GPU in the Space settings (paid) or run the model locally.

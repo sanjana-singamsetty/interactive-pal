@@ -4,6 +4,7 @@ import streamlit as st
 import config
 import ui_theme
 from boundaries import RATINGS, TONES, Boundaries
+from db import StoryDB, new_story_id
 from llm import OpenAICompatClient
 from story_engine import StoryEngine
 from story_setup import (FANTASY_PLOTS, FORMATS, GENDERS, METERS, ROLES, ROMANCE_PLOTS, SIDE_ROLES, TRAITS,
@@ -18,7 +19,17 @@ def get_client() -> OpenAICompatClient:
     return OpenAICompatClient()
 
 
+@st.cache_resource
+def get_db() -> tuple[StoryDB, str]:
+    """The example SQL database (db.py). If it can't be reached, the app still runs and saves nothing."""
+    try:
+        return StoryDB(), ""
+    except Exception as e:  # e.g. a wrong DATABASE_URL
+        return StoryDB("off"), f"{type(e).__name__}: {e}"
+
+
 client = get_client()
+db, db_error = get_db()
 ss = st.session_state
 ss.setdefault("story", None)
 
@@ -50,11 +61,18 @@ with st.sidebar:
     bounds = Boundaries(tone=tone, rating=rating,
                         hard_limits=[l.strip() for l in limits_text.splitlines() if l.strip()])
     st.caption("Some limits always apply, whatever you choose here, such as no sexual content involving minors.")
+    if db_error:
+        st.warning(f"Stories aren't being saved: {db_error}")
+    elif db.enabled:
+        votes = db.feedback_counts()
+        st.caption(f"💾 Stories are saved to `{db.label}` · 👍 {votes['up']} · 👎 {votes['down']}")
 
     if ss.story and st.button("Start a new story"):
         ss.story = None
         ss.pop("setup", None)
         ss.pop("texting_with", None)
+        ss.pop("story_id", None)
+        ss.pop("saved_sig", None)
         st.rerun()
 
 # The page colours follow the tone, and the glow follows the mood of whoever you're with.
@@ -116,6 +134,22 @@ def choice_buttons(story, key: str) -> str | None:
         if st.button(label, key=f"{key}_{i}", use_container_width=True):
             picked = choice
     return picked
+
+
+def feedback_buttons(kind: str, reply: str, key: str) -> None:
+    """👍/👎 on the latest reply, saved in the database for the next round of training."""
+    if not db.enabled or not reply:
+        return
+    votes = ss.setdefault("votes", {})
+    if key in votes:
+        st.caption("Thanks, saved 👍" if votes[key] > 0 else "Thanks, saved 👎")
+        return
+    up, down, _ = st.columns([1, 1, 10])
+    for col, vote, icon in ((up, 1, "👍"), (down, -1, "👎")):
+        if col.button(icon, key=f"fb_{key}_{vote}", help="Rate this reply. It helps train the next model."):
+            db.add_feedback(ss.story_id, kind, reply, vote)
+            votes[key] = vote
+            st.rerun()
 
 
 def stream_into(engine: StoryEngine, container) -> None:
@@ -195,6 +229,7 @@ if ss.story is None:
             story, result = (engine.begin(opening) if fmt == "Story" else engine.start_texting(opening))
             if result.ok:
                 ss.story, ss.setup = story, setup
+                ss.story_id = new_story_id()
                 st.rerun()
             show_result(result)
             ss.pop("notice", None)
@@ -209,6 +244,16 @@ story = ss.story
 for event in story.events:
     st.toast(event)
 story.events.clear()
+
+# Save the story whenever it has grown since the last save.
+ss.setdefault("story_id", new_story_id())
+_size = (len(story.passages), sum(len(turns) for turns in story.chats.values()))
+if db.enabled and ss.get("saved_sig") != _size:
+    try:
+        db.save_story(ss.story_id, story, tone=tone, rating=rating)
+        ss.saved_sig = _size
+    except Exception as e:
+        st.caption(f"Couldn't save the story: {e}")
 
 # ---------------- Text simulator ----------------
 if story.format == "Text simulator":
@@ -229,6 +274,9 @@ if story.format == "Text simulator":
             for line in turn["content"].splitlines():
                 if line.strip():
                     st.write(line)
+    _turns = story.chats.get(name, [])
+    if _turns and _turns[-1]["role"] != "user":
+        feedback_buttons("text", _turns[-1]["content"], f"text_{name}_{len(_turns)}")
     feelings_panel(engine, story, only=name)
     picked = None
     if story.choices:
@@ -263,6 +311,8 @@ for p in story.passages:
         st.markdown(f"> ✍️ {p.text}")
     else:
         st.markdown(p.text)
+if story.passages and story.passages[-1].author == "ai":
+    feedback_buttons("story", story.passages[-1].text, f"story_{len(story.passages)}")
 live = st.container()  # the next part appears here while it's being written
 direction = None
 feelings_panel(engine, story)
