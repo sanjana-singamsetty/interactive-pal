@@ -4,3 +4,6 @@ __pycache__/
 .pytest_cache/
 training/data/
 pal_data/
+data/
+*.db
+evals/runs/
