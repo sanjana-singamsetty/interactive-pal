@@ -1,0 +1,7 @@
+# Pastel look. Presentation only.
+[theme]
+base = "light"
+primaryColor = "#e0558f"
+backgroundColor = "#fffafc"
+secondaryBackgroundColor = "#f6efff"
+textColor = "#3d2c4e"

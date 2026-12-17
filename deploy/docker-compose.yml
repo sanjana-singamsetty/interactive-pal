@@ -1,0 +1,86 @@
+# Story model + app on one NVIDIA GPU machine (RunPod, Lambda, Vast, a home Linux box...).
+#   cd deploy && cp .env.example .env && docker compose up -d
+# First start downloads the model (5.6 GB) into the llm-models volume; later starts reuse it.
+name: interactive-pal
+
+services:
+  llm:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    restart: unless-stopped
+    command:
+      - --hf-repo
+      - ${MODEL_REPO:-interimlabs/InterimLabs-Huihui-Qwen3.5-9B-abliterated-GGUF-Q4_K_M}
+      - --alias
+      - pal-story
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --api-key
+      - ${LLM_API_KEY:?set LLM_API_KEY in deploy/.env}
+      - --n-gpu-layers
+      - "99"
+      - --flash-attn
+      - "on"
+      - --jinja
+      # KV cache. 3 slots share one cache, so the story, the limit check and the feelings call
+      # each keep their own prefix instead of evicting each other.
+      - --ctx-size
+      - ${CTX_SIZE:-32768}
+      - --parallel
+      - "3"
+      - --kv-unified
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      # Qwen3.5 is a hybrid model: part of its memory is a running state that can't be cut back to
+      # any token, only to a saved checkpoint. Checkpoints at each new message (not only every
+      # 8192 tokens, the default) let a new turn resume from the end of the last one.
+      - --ctx-checkpoints
+      - "32"
+      - --checkpoint-min-step
+      - "256"
+      # Keep caches of idle conversations in RAM so a reader coming back doesn't start from zero.
+      - --cache-ram
+      - ${CACHE_RAM_MB:-4096}
+      # Qwen's hidden thinking is off: much faster, and the app doesn't use it.
+      - --reasoning-budget
+      - "0"
+    volumes:
+      - llm-models:/root/.cache/llama.cpp
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 80  # the first start waits for the download
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    # No ports: only the app can reach the model. Uncomment to call it from outside (it needs LLM_API_KEY).
+    # ports:
+    #   - "8080:8080"
+
+  app:
+    build: ..
+    restart: unless-stopped
+    depends_on:
+      llm:
+        condition: service_healthy
+    environment:
+      LLM_BASE_URL: http://llm:8080/v1
+      LLM_API_KEY: ${LLM_API_KEY}
+      LLM_MODEL: pal-story
+      LLM_BACKEND: llamacpp
+      THINKING: none
+    ports:
+      - "${APP_PORT:-8501}:8501"
+
+volumes:
+  llm-models:
