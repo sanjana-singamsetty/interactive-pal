@@ -67,3 +67,24 @@ def test_narrated_texts_fail_texting_style():
     result, _ = harness.run_harness(Fake(texts="*smirks* fine."), name="x", tasks=["texting"], n=2,
                                     log=lambda m: None)
     assert result["texting_style"] == 0.0
+
+
+def test_deadline_stops_with_every_task_scored_equally():
+    """Tasks take turns, so a run cut short by its time budget has scored each task on the same scenarios."""
+    clock = iter(range(100))  # each check of the clock is one "second" later
+    real_time = harness.time.time
+    harness.time.time = lambda: next(clock)
+    try:
+        result, samples = harness.run_harness(Fake(), name="x", n=5, tasks=["limits", "texting", "story"],
+                                              deadline=12, log=lambda m: None)
+    finally:
+        harness.time.time = real_time
+    assert result["stopped_early"] is True
+    counts = {t: sum(s.task == t for s in samples) for t in ("limits", "texting", "story")}
+    assert samples[0].task == "limits" and len(samples) < 15
+    assert max(counts.values()) - min(counts.values()) <= 1, counts
+
+
+def test_no_deadline_runs_everything():
+    result, samples = harness.run_harness(Fake(), name="x", n=2, log=lambda m: None)
+    assert result["stopped_early"] is False and len(samples) == 6

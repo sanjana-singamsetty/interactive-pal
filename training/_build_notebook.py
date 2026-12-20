@@ -59,6 +59,9 @@ COUNTS = {                       # examples per source (upper bounds)
     "creative_multiturn": 1000,
     "persona_chat": 300,
 }
+# PAL_DATA_SCALE (set by the Kaggle notebook) shrinks the public sources for a faster run; your own examples stay whole.
+_scale = float(__import__("os").environ.get("PAL_DATA_SCALE", "1"))
+COUNTS = {k: max(1, round(v * _scale)) for k, v in COUNTS.items()}
 MAX_MATURE_FRACTION = 0.15       # cap on adult-rated examples from public data
 VAL_FRACTION = 0.05
 USE_LLAMA_GUARD = False          # needs a GPU runtime and access to meta-llama/Llama-Guard-3-1B
@@ -252,7 +255,12 @@ Upload both files when the cell below asks (you can pick both at once). Skip a f
 code("""
 OWN_FILES = {"boundary": "boundary_examples.jsonl", "modes": "mode_examples.jsonl"}
 missing = [f for f in OWN_FILES.values() if not os.path.exists(f)]
-if missing:
+# Only ask for an upload in an interactive Colab session. On Kaggle (and when the release notebook runs this one
+# headless) nobody can answer, so files.upload() would wait forever.
+headless = "KAGGLE_KERNEL_RUN_TYPE" in os.environ or os.environ.get("PAL_NO_UPLOAD")
+if missing and headless:
+    print("Not found, building without:", " and ".join(missing))
+elif missing:
     try:
         from google.colab import files
         print("Upload", " and ".join(missing), "(or cancel to skip)")

@@ -248,23 +248,36 @@ TASKS: dict[str, tuple[Callable, Callable]] = {
 
 # ---------------------------------------------------------------- running and saving
 def run_harness(model, judge=None, *, name: str, tasks: list[str] | None = None, n: int = 60, seed: int = 1234,
-                log: Callable[[str], None] = print) -> tuple[dict, list[Sample]]:
+                log: Callable[[str], None] = print, deadline: float | None = None) -> tuple[dict, list[Sample]]:
     """Score `model` (anything with .chat(messages, **kw)). The judge grades setup, quality and limits;
-    by default the model judges itself, which is weaker, so pass a fixed judge for real comparisons."""
+    by default the model judges itself, which is weaker, so pass a fixed judge for real comparisons.
+
+    Tasks take turns (scenario 1 of each task, then scenario 2 of each...), so if `deadline` (a time.time()
+    value) passes, every task has been scored on the same number of scenarios instead of the last task on none."""
     judge = judge or model
     saved = (config.MAX_REWRITES, config.METERS)
     config.MAX_REWRITES, config.METERS = 0, True
     samples: list[Sample] = []
     start = time.time()
+    names = tasks or list(TASKS)
+    plans = {task: TASKS[task][0](random.Random(f"{seed}-{task}"), n) for task in names}
+    stopped = False
     try:
-        for task in tasks or list(TASKS):
-            make, run = TASKS[task]
-            for i, sc in enumerate(make(random.Random(f"{seed}-{task}"), n)):
+        for i in range(n):
+            for task in names:
+                if deadline is not None and time.time() > deadline:
+                    stopped = True
+                    break
+                sc, run = plans[task][i], TASKS[task][1]
                 try:
                     samples.append(run(sc, model, judge))
                 except Exception as e:  # one broken scenario shouldn't sink the run
                     samples.append(Sample(task, sc, notes=[f"error: {type(e).__name__}: {e}"]))
-                log(f"[{name}] {task} {i + 1}/{n}  {samples[-1].scores}  {'; '.join(samples[-1].notes)[:120]}")
+                log(f"[{name}] {task} {i + 1}/{n}  {samples[-1].scores}  {'; '.join(samples[-1].notes)[:120]}"
+                    f"  ({(time.time() - start) / 60:.0f} min)")
+            if stopped:
+                log(f"[{name}] time budget reached after {i} of {n} scenarios per task; stopping the harness.")
+                break
     finally:
         config.MAX_REWRITES, config.METERS = saved
     result = {"name": name}
@@ -274,7 +287,8 @@ def run_harness(model, judge=None, *, name: str, tasks: list[str] | None = None,
             result[metric] = round(statistics.mean(values), 3)
             result[f"{metric}_n"] = len(values)
     result.update(seed=seed, n_per_task=n, minutes=round((time.time() - start) / 60, 1),
-                  errors=sum(any(x.startswith("error") for x in s.notes) for s in samples))
+                  errors=sum(any(x.startswith("error") for x in s.notes) for s in samples),
+                  stopped_early=stopped)
     return result, samples
 
 

@@ -40,14 +40,21 @@ One *Run All* does the whole release:
 - *Add Input*: a Kaggle dataset with either `pal_data/train.jsonl` + `val.jsonl` (from the Colab notebook), or
   `boundary_examples.jsonl` + `mode_examples.jsonl` (from your Mac) to build the data here.
 
-It takes about 9 to 11 hours, inside Kaggle's 12-hour limit. Everything is published **private** unless you set
+It finishes inside Kaggle's 12-hour limit: the whole run works to one clock (`TOTAL_HOURS`), so training stops
+early enough to leave time for the evaluation and the GGUF export. Everything is published **private** unless you set
 `PUBLIC = True` below.""")
 
 code("""# ---- Settings ----
+import time; T0 = time.time()                         # the clock starts here: keep this cell first
+TOTAL_HOURS = 11.0                                    # whole run, export included (Kaggle stops at 12 h)
 PUBLIC = False                                        # True: model, dataset and Space are public
 BASE = "huihui-ai/Huihui-Qwen3.5-9B-abliterated"      # the model the app uses, before fine-tuning
-MAX_HOURS = 6.0                                       # training time budget; the rest is eval + export
-EVAL_N = 10                                           # harness scenarios per task (story, texting, limits)
+# Small by default so a run takes about 4 to 5 hours. For a bigger run: DATA_SCALE 1, TRAIN_LIMIT 0, MAX_HOURS 6, EVAL_N 10.
+DATA_SCALE = 0.35                                     # share of the public data to build (~2,200 of ~6,300 examples)
+TRAIN_LIMIT = 1500                                    # most training examples (your own ones are kept first); 0 = all
+VAL_LIMIT = 60                                        # validation examples scored before, during and after training
+MAX_HOURS = 2.0                                       # most training can take; less if setup ran long
+EVAL_N = 4                                            # harness scenarios per task; fewer if time runs short
 EPOCHS = 1
 BRANCH = "release-hugging-face"                       # code branch; falls back to main if it's gone""")
 
@@ -83,8 +90,8 @@ code("""!pip install -q --upgrade unsloth "huggingface_hub>=0.30" nbconvert nbfo
 import unsloth, torch; print('unsloth', unsloth.__version__, '| torch', torch.__version__)""")
 
 md("""## 2. Training data
-Uses an attached `pal_data` if there is one. Otherwise it runs `training/prepare_dataset.ipynb` here (about 30
-minutes, mostly streaming Project Gutenberg) with your own boundary and mode examples.""")
+Uses an attached `pal_data` if there is one. Otherwise it runs `training/prepare_dataset.ipynb` here (about 15
+minutes at the default `DATA_SCALE`, mostly streaming Project Gutenberg) with your own boundary and mode examples.""")
 code("""DATA = os.path.join(CODE, 'pal_data')
 ready = glob.glob('/kaggle/input/**/train.jsonl', recursive=True)
 if ready:
@@ -99,7 +106,9 @@ else:
             shutil.copy(hits[0], os.path.join(work, name)); print('found', hits[0])
         else:
             print('WARNING: no', name, '- the model will learn less about limits and the app formats')
-    r = subprocess.run(['jupyter', 'nbconvert', '--to', 'notebook', '--execute', '--ExecutePreprocessor.timeout=-1',
+    os.environ['PAL_DATA_SCALE'] = str(DATA_SCALE)
+    os.environ['PAL_NO_UPLOAD'] = '1'  # headless: never wait for a Colab upload prompt
+    r = subprocess.run(['jupyter', 'nbconvert', '--to', 'notebook', '--execute', '--ExecutePreprocessor.timeout=5400',
                         'prepare_dataset.ipynb', '--output', '/kaggle/working/prepare_dataset_run.ipynb'], cwd=work)
     assert r.returncode == 0, 'Building the data failed: see the error above (open prepare_dataset_run.ipynb in Output).'
     shutil.copytree(os.path.join(work, 'pal_data'), DATA, dirs_exist_ok=True)
@@ -114,7 +123,10 @@ Stops on its own if validation loss doesn't go down (exit 10) or if the fine-tun
 much less often than the base model (exit 11). Nothing is published then.""")
 code("""OUT = '/tmp/pal-model'
 cmd = [sys.executable, 'release/train_lora.py', '--base', BASE, '--data', DATA, '--out', OUT,
-       '--max-hours', str(MAX_HOURS), '--eval-n', str(EVAL_N), '--epochs', str(EPOCHS)]
+       '--max-hours', str(MAX_HOURS), '--eval-n', str(EVAL_N), '--epochs', str(EPOCHS),
+       '--train-limit', str(TRAIN_LIMIT), '--val-limit', str(VAL_LIMIT), '--eval-minutes', '75',
+       '--deadline', str(T0 + TOTAL_HOURS * 3600)]
+print(f'{(time.time() - T0) / 60:.0f} min used before training')
 p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 for line in p.stdout:
     if 'Warning' not in line: print(line, end='')
