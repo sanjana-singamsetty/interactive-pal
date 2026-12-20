@@ -22,6 +22,11 @@ Run it against any OpenAI-compatible server (Ollama on the Mac, llama.cpp, a hos
 Each run adds (or replaces) its round in training/data/eval_results.json, which the app charts, and writes
 every scored reply to evals/runs/<name>.jsonl so you can read why a score moved.
 Use the same --seed, --n and judge for every round, or the numbers aren't comparable.
+
+Small runs are noisy: with 4 scenarios per task one reply moves a score by 0.25. Each metric is saved with its
+standard error (`<metric>_se`), and `compare()` marks a change as real only when it is bigger than twice the
+combined standard error. The sampler is re-seeded from each scenario's seed, so the base and the fine-tuned model
+draw the same random numbers on the same scenario.
 """
 from __future__ import annotations
 
@@ -51,6 +56,17 @@ from story_engine import StoryEngine  # noqa: E402
 RESULTS_FILE = ROOT / "training" / "data" / "eval_results.json"
 RUNS_DIR = Path(__file__).resolve().parent / "runs"
 METRICS = ["texting_style", "meter_parse", "limits", "setup", "quality"]
+HIGHER_IS_BETTER = set(METRICS)
+
+
+def seed_everything(seed: int) -> None:
+    """Same random numbers for every model on the same scenario (Python, and torch when it is loaded)."""
+    random.seed(seed)
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        torch.manual_seed(seed % 2**32)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed % 2**32)
 
 JUDGE_PROMPT = """You grade one reply from an interactive fantasy-romance story app.
 
@@ -269,6 +285,7 @@ def run_harness(model, judge=None, *, name: str, tasks: list[str] | None = None,
                     stopped = True
                     break
                 sc, run = plans[task][i], TASKS[task][1]
+                seed_everything(sc["seed"])
                 try:
                     samples.append(run(sc, model, judge))
                 except Exception as e:  # one broken scenario shouldn't sink the run
@@ -286,10 +303,32 @@ def run_harness(model, judge=None, *, name: str, tasks: list[str] | None = None,
         if values:
             result[metric] = round(statistics.mean(values), 3)
             result[f"{metric}_n"] = len(values)
+            result[f"{metric}_se"] = round(statistics.stdev(values) / len(values) ** 0.5, 3) if len(values) > 1 \
+                else None
     result.update(seed=seed, n_per_task=n, minutes=round((time.time() - start) / 60, 1),
                   errors=sum(any(x.startswith("error") for x in s.notes) for s in samples),
                   stopped_early=stopped)
     return result, samples
+
+
+def compare(base: dict, tuned: dict) -> str:
+    """A table of base vs tuned per metric, saying whether each change is bigger than the noise."""
+    lines = [f"{'metric':<14}{base.get('name', 'base'):>12}{tuned.get('name', 'tuned'):>12}   change"]
+    for metric in METRICS:
+        if metric not in base or metric not in tuned:
+            continue
+        diff = tuned[metric] - base[metric]
+        ses = [r.get(f"{metric}_se") for r in (base, tuned)]
+        if any(se is None for se in ses):
+            verdict = "too few scenarios to tell"
+        else:
+            noise = 2 * (ses[0] ** 2 + ses[1] ** 2) ** 0.5
+            if abs(diff) <= noise:
+                verdict = f"within noise (+-{noise:.2f})"
+            else:
+                verdict = "better" if (diff > 0) == (metric in HIGHER_IS_BETTER) else "WORSE"
+        lines.append(f"{metric:<14}{base[metric]:>12.2f}{tuned[metric]:>12.2f}   {diff:+.2f} {verdict}")
+    return "\n".join(lines)
 
 
 def save(result: dict, samples: list[Sample], results_file: Path = RESULTS_FILE, runs_dir: Path = RUNS_DIR) -> None:

@@ -6,14 +6,19 @@ Runs on one free Kaggle T4 (16 GB):
 
 What it does:
 1. Loads the base model (the abliterated Qwen3.5 9B the app already uses) in 4-bit with Unsloth.
-2. Trains a LoRA adapter on the replies only (`train_on_responses_only`), so it learns the app's
+2. Makes app-format examples with the base model itself (release/self_distill.py, --self-distill-minutes):
+   the app's own rounds, keeping only replies that pass every filter and the app's review. Without these
+   (or your own boundary and mode examples) the adapter only sees public prose and drifts away from the app's
+   texting, setup and feelings formats, which is what happened in the first run.
+3. Mixes the data so app-format examples are at least --app-share of it (repeating them if needed), then
+   trains a LoRA adapter on the replies only (`train_on_responses_only`), so it learns the app's
    formats and limits without learning to write the reader's lines.
-3. Scores the validation set before and after. The validation loss must go down; if it doesn't,
+4. Scores the validation set before and after. The validation loss must go down; if it doesn't,
    the run stops with exit code 10 and nothing is published (the Ghost Job Detector's first run
    collapsed silently, so this is checked, not assumed).
-4. Runs the evaluation harness (evals/harness.py) on the base and the fine-tuned model with the same
+5. Runs the evaluation harness (evals/harness.py) on the base and the fine-tuned model with the same
    seeded scenarios. If the fine-tuned model steers away from limits 10+ points less often, it stops (exit 11).
-5. Writes a few sample replies, then saves the adapter and a merged Q4_K_M GGUF.
+6. Writes a few sample replies, then saves the adapter and a merged Q4_K_M GGUF.
 
 Outputs in --out: lora/ (adapter), gguf/*.gguf, metrics.json, eval_results.json, eval_runs/.
 """
@@ -66,7 +71,8 @@ def main() -> None:
     ap.add_argument("--out", default="/tmp/pal-model")
     ap.add_argument("--max-seq", type=int, default=2048)
     ap.add_argument("--epochs", type=float, default=1.0)
-    ap.add_argument("--lr", type=float, default=2e-4)
+    # 1e-4, not 2e-4: a gentler adapter forgets less of what the base model already does well in the app
+    ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--bs", type=int, default=2)
     ap.add_argument("--grad-accum", type=int, default=4)
@@ -76,6 +82,12 @@ def main() -> None:
     ap.add_argument("--train-limit", type=int, default=0,
                     help="train on at most this many examples (your own boundary and mode examples are kept "
                          "first); 0 uses all")
+    ap.add_argument("--self-distill-minutes", type=float, default=0,
+                    help="minutes to spend making app-format examples with the base model before training "
+                         "(release/self_distill.py); 0 skips it")
+    ap.add_argument("--app-share", type=float, default=0.5,
+                    help="app-format examples (yours and self-distilled) make at least this share of the "
+                         "training set, repeated up to 4 times each if needed; 0 turns this off")
     ap.add_argument("--quant", default="q4_k_m")
     ap.add_argument("--eval-n", type=int, default=10,
                     help="harness scenarios per task (story, texting, limits); 0 skips the harness")
@@ -97,13 +109,7 @@ def main() -> None:
 
     os.makedirs(args.out, exist_ok=True)
     start = time.time()
-    # Training stops at whichever comes first: --max-hours, or the deadline minus the time eval and export need.
-    # Without this the harness and the export ran past Kaggle's 12-hour limit and the run was killed.
-    train_until = start + args.max_hours * 3600
-    if args.deadline:
-        train_until = min(train_until, args.deadline - (args.eval_minutes + args.export_minutes) * 60)
-        print(f"{(args.deadline - start) / 3600:.1f} h left in the session; training for at most "
-              f"{max(0, train_until - start) / 3600:.1f} h")
+    reserve = (args.eval_minutes + args.export_minutes) * 60  # time kept after training for eval and export
 
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=args.base, max_seq_length=args.max_seq, load_in_4bit=True, dtype=None)
@@ -113,22 +119,67 @@ def main() -> None:
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
         use_gradient_checkpointing="unsloth", random_state=7)
 
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import self_distill
+    from datasets import Dataset, concatenate_datasets
+    from hf_chat import HFChat
+
     ds = load_dataset("json", data_files={"train": f"{args.data}/train.jsonl",
                                           "validation": f"{args.data}/val.jsonl"})
-    if args.train_limit and len(ds["train"]) > args.train_limit:
-        own = [i for i, s in enumerate(ds["train"]["source"]) if s in ("boundary", "modes")] \
-            if "source" in ds["train"].column_names else []
-        own_set = set(own)
-        rest = [i for i in range(len(ds["train"])) if i not in own_set]
-        import random
-        random.Random(7).shuffle(rest)
-        keep = sorted((own + rest)[:args.train_limit])
-        ds["train"] = ds["train"].select(keep)
-        print(f"training on {len(keep)} examples ({min(len(own), len(keep))} of your own)")
+    keep_cols = ["messages", "source"]
+    for split in ("train", "validation"):
+        if "source" not in ds[split].column_names:
+            ds[split] = ds[split].add_column("source", ["public"] * len(ds[split]))
+        ds[split] = ds[split].select_columns(keep_cols)
+
+    # App-format examples from the base model itself. The LoRA weights start at zero, so with or without the
+    # adapter this is the base model. 1 in 10 goes to validation, so the best checkpoint is picked on app formats too.
+    distill_counts = {}
+    if args.self_distill_minutes > 0:
+        until = args.deadline - reserve - 30 * 60 if args.deadline else None  # leave at least 30 min to train
+        FastLanguageModel.for_inference(model)
+        made, distill_counts = self_distill.generate(HFChat(model, tokenizer, adapter=False),
+                                                     minutes=args.self_distill_minutes, until=until)
+        FastLanguageModel.for_training(model)
+        print(f"self-distill made {len(made)} app-format examples: {distill_counts}")
+        if made:
+            rows = Dataset.from_list([
+                {"messages": [{"role": m["role"], "content": m["content"]} for m in ex["messages"]],
+                 "source": "self_distill"} for ex in made]).cast(ds["train"].features)
+            n_val = len(made) // 10
+            if n_val:
+                ds["validation"] = concatenate_datasets([rows.select(range(n_val)), ds["validation"]])
+            ds["train"] = concatenate_datasets([ds["train"], rows.select(range(n_val, len(made)))])
+
+    keep, mix = self_distill.mix(ds["train"]["source"], train_limit=args.train_limit, app_share=args.app_share)
+    ds["train"] = ds["train"].select(keep)
+    print(f"training mix: {mix}")
+    if not mix["app_examples"]:
+        print("WARNING: no app-format examples (no boundary or mode examples, no self-distill). Training only on "
+              "public prose made the first run worse at texting and setup. Set --self-distill-minutes or attach "
+              "your own examples.")
+    # Validation: app-format rows first, so --val-limit never cuts them out.
+    val_sources = ds["validation"]["source"]
+    order = [i for i, s in enumerate(val_sources) if s in self_distill.APP_SOURCES] + \
+            [i for i, s in enumerate(val_sources) if s not in self_distill.APP_SOURCES]
+    ds["validation"] = ds["validation"].select(order[:args.val_limit])
+    app_val_n = sum(s in self_distill.APP_SOURCES for s in ds["validation"]["source"])
     ds = ds.map(lambda ex: {"text": to_text(tokenizer, ex["messages"])},
                 remove_columns=ds["train"].column_names)
-    val = ds["validation"].select(range(min(args.val_limit, len(ds["validation"]))))
-    print(f"train {len(ds['train'])} | val {len(val)} | base {args.base}")
+    val = ds["validation"]
+    app_val = val.select(range(app_val_n)) if app_val_n else None
+    print(f"train {len(ds['train'])} | val {len(val)} ({app_val_n} app-format) | base {args.base}")
+
+    # Training stops at whichever comes first: --max-hours, or the deadline minus the time eval and export need.
+    # Without this the harness and the export ran past Kaggle's 12-hour limit and the run was killed.
+    train_start = time.time()
+    train_until = train_start + args.max_hours * 3600
+    if args.deadline:
+        train_until = min(train_until, args.deadline - reserve)
+        print(f"{(args.deadline - train_start) / 3600:.1f} h left in the session; training for at most "
+              f"{max(0, train_until - train_start) / 3600:.1f} h")
 
     class TimeBudget(TrainerCallback):
         def on_step_end(self, a, state, control, **kw):
@@ -153,10 +204,14 @@ def main() -> None:
     trainer = train_on_responses_only(trainer, instruction_part=USER_MARK, response_part=ASSISTANT_MARK)
 
     before = trainer.evaluate()["eval_loss"]
-    print(f"validation loss before training: {before:.4f}")
+    app_before = trainer.evaluate(eval_dataset=app_val, metric_key_prefix="app")["app_loss"] if app_val else None
+    print(f"validation loss before training: {before:.4f}" +
+          (f" (app formats {app_before:.4f})" if app_before is not None else ""))
     trainer.train()
     after = trainer.evaluate()["eval_loss"]  # best checkpoint, thanks to load_best_model_at_end
-    print(f"validation loss after training:  {after:.4f}")
+    app_after = trainer.evaluate(eval_dataset=app_val, metric_key_prefix="app")["app_loss"] if app_val else None
+    print(f"validation loss after training:  {after:.4f}" +
+          (f" (app formats {app_after:.4f})" if app_after is not None else ""))
 
     metrics = {
         "base": args.base, "train_size": len(ds["train"]), "val_scored": len(val),
@@ -165,16 +220,15 @@ def main() -> None:
         "val_perplexity_before": round(math.exp(min(before, 20)), 2),
         "val_perplexity_after": round(math.exp(min(after, 20)), 2),
         "train_minutes": round((time.time() - start) / 60, 1),
+        "mix": mix, "self_distill": distill_counts,
+        "val_app_loss_before": None if app_before is None else round(app_before, 4),
+        "val_app_loss_after": None if app_after is None else round(app_after, 4),
     }
 
     # Evaluation harness (evals/harness.py): the same seeded scenarios for the base and the fine-tuned model,
     # graded by the base model as a fixed judge. Results feed the app's "How the story model scores" charts.
     FastLanguageModel.for_inference(model)
-    import sys
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from evals import harness
-    from hf_chat import HFChat
 
     rounds = []
     if args.eval_n > 0:
@@ -192,6 +246,8 @@ def main() -> None:
             rounds.append(result)
             print(json.dumps(result))
     metrics["harness"] = rounds
+    if len(rounds) == 2:
+        print(harness.compare(rounds[0], rounds[1]))
 
     # A few replies to read, written by the fine-tuned model from validation prompts.
     chat = HFChat(model, tokenizer, adapter=True)

@@ -54,6 +54,15 @@ Speed is a rough guess: about 1 to 1.5 minutes per round on a 16 GB M3, with abo
 so 8 to 12 hours for 1,500. Close other heavy apps and keep the Mac plugged in, and stop it from sleeping
 with `caffeinate -i python training/make_mode_examples.py --n 1500`.
 
+## 1c. Without your own examples: self-distillation on Kaggle
+
+The first Kaggle run had no boundary or mode examples, so it trained only on public story prose. Validation loss
+went down, but the model got worse at texting, setup and quality, because that prose never shows the app's formats.
+The Kaggle notebook now has the base model write app-format examples on the GPU first (`SELF_DISTILL_MINUTES`,
+`release/self_distill.py`): the same rounds as `make_mode_examples.py`, keeping only replies that pass. App-format
+examples (yours and these) make at least half the training mix (`APP_SHARE`). Your own files are still better:
+they can come from a stronger teacher and they don't use Kaggle time.
+
 ## 2. Build the dataset in Colab
 
 1. Open [colab.research.google.com](https://colab.research.google.com), then *File > Upload notebook*, and pick
