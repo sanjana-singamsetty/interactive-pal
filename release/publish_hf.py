@@ -172,10 +172,10 @@ Stories and 👍/👎 votes are saved to a SQLite file that resets when the Spac
 
 
 def find_gguf(model_dir: Path) -> Path:
-    found = sorted(glob.glob(str(model_dir / "gguf" / "**" / "*.gguf"), recursive=True))
+    found = sorted(glob.glob(str(model_dir / "gguf*" / "**" / "*.gguf"), recursive=True))  # Unsloth may write gguf_gguf/
     found = [f for f in found if "q4_k_m" in os.path.basename(f).lower()] or found
     if not found:
-        raise SystemExit(f"No GGUF under {model_dir / 'gguf'}. Run release/train_lora.py first.")
+        raise SystemExit(f"No GGUF under {model_dir / 'gguf*'}. Run release/train_lora.py first.")
     return Path(found[0])
 
 
