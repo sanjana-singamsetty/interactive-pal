@@ -48,3 +48,7 @@ REVIEW_MAX_TOKENS = int(os.getenv("REVIEW_MAX_TOKENS", "80"))
 # Romance / trust / mood meters and suggested choices: one short extra call per reply.
 METERS = os.getenv("METERS", "on").lower() not in ("off", "0", "false", "no")
 METERS_MAX_TOKENS = int(os.getenv("METERS_MAX_TOKENS", "500"))  # four meters for each person plus three choices
+
+# Example SQL database for saved stories and 👍/👎 feedback (db.py). SQLite file by default;
+# set a Postgres URL to keep them across restarts of a hosted app, or "off" to save nothing.
+DATABASE_URL = os.getenv("DATABASE_URL") or f"sqlite:///{Path(__file__).with_name('data') / 'pal.db'}"

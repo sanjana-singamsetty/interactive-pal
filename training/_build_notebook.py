@@ -59,6 +59,9 @@ COUNTS = {                       # examples per source (upper bounds)
     "creative_multiturn": 1000,
     "persona_chat": 300,
 }
+# PAL_DATA_SCALE (set by the Kaggle notebook) shrinks the public sources for a faster run; your own examples stay whole.
+_scale = float(__import__("os").environ.get("PAL_DATA_SCALE", "1"))
+COUNTS = {k: max(1, round(v * _scale)) for k, v in COUNTS.items()}
 MAX_MATURE_FRACTION = 0.15       # cap on adult-rated examples from public data
 VAL_FRACTION = 0.05
 USE_LLAMA_GUARD = False          # needs a GPU runtime and access to meta-llama/Llama-Guard-3-1B
@@ -99,8 +102,29 @@ def keep(ex, check_text=None):
     stats[src]["kept"] += 1
     return True
 
+SKIPPED = []  # sources that couldn't be read
+
+
+# Rows of a public dataset, shuffled. If the dataset's card lists different columns from its files
+# (a CastError), it's read again as plain JSON files. A source that still can't be read is skipped with
+# a warning, so one broken source can't stop the whole build.
 def stream(name, split="train"):
-    return load_dataset(name, split=split, streaming=True).shuffle(seed=SEED, buffer_size=2000)
+    loaders = [lambda: load_dataset(name, split=split, streaming=True),
+               lambda: load_dataset("json", data_files=f"hf://datasets/{name}/**/*.json*", split="train",
+                                    streaming=True)]
+    for i, load in enumerate(loaders):
+        yielded = 0
+        try:
+            for row in load().shuffle(seed=SEED, buffer_size=2000):
+                yielded += 1
+                yield row
+            return
+        except Exception as e:
+            print(f"WARNING: {name} ({'card' if i == 0 else 'raw JSON'}): {type(e).__name__}: {str(e)[:160]}")
+            if yielded:  # rows already used: keep them, stop here
+                return
+    print(f"WARNING: skipped {name}")
+    SKIPPED.append(name)
 
 data = {k: [] for k in COUNTS}
 """)
@@ -231,7 +255,12 @@ Upload both files when the cell below asks (you can pick both at once). Skip a f
 code("""
 OWN_FILES = {"boundary": "boundary_examples.jsonl", "modes": "mode_examples.jsonl"}
 missing = [f for f in OWN_FILES.values() if not os.path.exists(f)]
-if missing:
+# Only ask for an upload in an interactive Colab session. On Kaggle (and when the release notebook runs this one
+# headless) nobody can answer, so files.upload() would wait forever.
+headless = "KAGGLE_KERNEL_RUN_TYPE" in os.environ or os.environ.get("PAL_NO_UPLOAD")
+if missing and headless:
+    print("Not found, building without:", " and ".join(missing))
+elif missing:
     try:
         from google.colab import files
         print("Upload", " and ".join(missing), "(or cancel to skip)")
@@ -311,6 +340,9 @@ summary = {
     "mature_dropped_by_cap": max(0, len(mature) - cap),
     "filter_stats": {k: dict(v) for k, v in stats.items()},
 }
+summary["skipped_sources"] = SKIPPED
+if not allx:
+    raise SystemExit("No training examples were built. Check the warnings above.")
 json.dump(summary, open(f"{OUT_DIR}/stats.json", "w"), indent=2)
 print(json.dumps(summary, indent=2))
 
