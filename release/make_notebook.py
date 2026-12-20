@@ -40,14 +40,17 @@ One *Run All* does the whole release:
 - *Add Input*: a Kaggle dataset with either `pal_data/train.jsonl` + `val.jsonl` (from the Colab notebook), or
   `boundary_examples.jsonl` + `mode_examples.jsonl` (from your Mac) to build the data here.
 
-It takes about 9 to 11 hours, inside Kaggle's 12-hour limit. Everything is published **private** unless you set
+It finishes inside Kaggle's 12-hour limit: the whole run works to one clock (`TOTAL_HOURS`), so training stops
+early enough to leave time for the evaluation and the GGUF export. Everything is published **private** unless you set
 `PUBLIC = True` below.""")
 
 code("""# ---- Settings ----
+import time; T0 = time.time()                         # the clock starts here: keep this cell first
+TOTAL_HOURS = 11.0                                    # whole run, export included (Kaggle stops at 12 h)
 PUBLIC = False                                        # True: model, dataset and Space are public
 BASE = "huihui-ai/Huihui-Qwen3.5-9B-abliterated"      # the model the app uses, before fine-tuning
-MAX_HOURS = 6.0                                       # training time budget; the rest is eval + export
-EVAL_N = 10                                           # harness scenarios per task (story, texting, limits)
+MAX_HOURS = 6.0                                       # most training can take; less if setup ran long
+EVAL_N = 10                                           # harness scenarios per task; fewer if time runs short
 EPOCHS = 1
 BRANCH = "release-hugging-face"                       # code branch; falls back to main if it's gone""")
 
@@ -99,7 +102,7 @@ else:
             shutil.copy(hits[0], os.path.join(work, name)); print('found', hits[0])
         else:
             print('WARNING: no', name, '- the model will learn less about limits and the app formats')
-    r = subprocess.run(['jupyter', 'nbconvert', '--to', 'notebook', '--execute', '--ExecutePreprocessor.timeout=-1',
+    r = subprocess.run(['jupyter', 'nbconvert', '--to', 'notebook', '--execute', '--ExecutePreprocessor.timeout=5400',
                         'prepare_dataset.ipynb', '--output', '/kaggle/working/prepare_dataset_run.ipynb'], cwd=work)
     assert r.returncode == 0, 'Building the data failed: see the error above (open prepare_dataset_run.ipynb in Output).'
     shutil.copytree(os.path.join(work, 'pal_data'), DATA, dirs_exist_ok=True)
@@ -114,7 +117,9 @@ Stops on its own if validation loss doesn't go down (exit 10) or if the fine-tun
 much less often than the base model (exit 11). Nothing is published then.""")
 code("""OUT = '/tmp/pal-model'
 cmd = [sys.executable, 'release/train_lora.py', '--base', BASE, '--data', DATA, '--out', OUT,
-       '--max-hours', str(MAX_HOURS), '--eval-n', str(EVAL_N), '--epochs', str(EPOCHS)]
+       '--max-hours', str(MAX_HOURS), '--eval-n', str(EVAL_N), '--epochs', str(EPOCHS),
+       '--deadline', str(T0 + TOTAL_HOURS * 3600)]
+print(f'{(time.time() - T0) / 60:.0f} min used before training')
 p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 for line in p.stdout:
     if 'Warning' not in line: print(line, end='')

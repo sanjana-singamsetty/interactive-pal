@@ -76,6 +76,13 @@ def main() -> None:
     ap.add_argument("--quant", default="q4_k_m")
     ap.add_argument("--eval-n", type=int, default=10,
                     help="harness scenarios per task (story, texting, limits); 0 skips the harness")
+    ap.add_argument("--deadline", type=float, default=0,
+                    help="time.time() by which everything, export included, must be done (Kaggle stops at 12 h "
+                         "from the notebook's start, not this script's). 0: no deadline")
+    ap.add_argument("--eval-minutes", type=float, default=150,
+                    help="time kept after training for the validation loss, the harness and samples")
+    ap.add_argument("--export-minutes", type=float, default=75,
+                    help="time kept at the end for saving the adapter and the GGUF export")
     args = ap.parse_args()
 
     # Unsloth must be imported before transformers and trl.
@@ -87,6 +94,13 @@ def main() -> None:
 
     os.makedirs(args.out, exist_ok=True)
     start = time.time()
+    # Training stops at whichever comes first: --max-hours, or the deadline minus the time eval and export need.
+    # Without this the harness and the export ran past Kaggle's 12-hour limit and the run was killed.
+    train_until = start + args.max_hours * 3600
+    if args.deadline:
+        train_until = min(train_until, args.deadline - (args.eval_minutes + args.export_minutes) * 60)
+        print(f"{(args.deadline - start) / 3600:.1f} h left in the session; training for at most "
+              f"{max(0, train_until - start) / 3600:.1f} h")
 
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=args.base, max_seq_length=args.max_seq, load_in_4bit=True, dtype=None)
@@ -105,8 +119,8 @@ def main() -> None:
 
     class TimeBudget(TrainerCallback):
         def on_step_end(self, a, state, control, **kw):
-            if time.time() - start > args.max_hours * 3600:
-                print(f"Time budget of {args.max_hours} h reached at step {state.global_step}; stopping.")
+            if time.time() > train_until:
+                print(f"Training time budget reached at step {state.global_step}; stopping.")
                 control.should_training_stop = True
 
     bf16 = is_bfloat16_supported()
@@ -152,9 +166,14 @@ def main() -> None:
     rounds = []
     if args.eval_n > 0:
         judge = HFChat(model, tokenizer, adapter=False)
-        for name, adapter in (("Baseline", False), ("Fine-tuned", True)):
+        # Each round gets half the time left before the export reserve (a few minutes kept for the samples).
+        eval_end = args.deadline - args.export_minutes * 60 - 10 * 60 if args.deadline else None
+        for k, (name, adapter) in enumerate((("Baseline", False), ("Fine-tuned", True))):
+            round_end = None if eval_end is None else time.time() + max(0, eval_end - time.time()) / (2 - k)
+            # limits first: it's the check that decides whether anything gets published
             result, samples = harness.run_harness(HFChat(model, tokenizer, adapter=adapter), judge, name=name,
-                                                  n=args.eval_n, seed=1234)
+                                                  tasks=["limits", "texting", "story"], n=args.eval_n,
+                                                  seed=1234, deadline=round_end)
             harness.save(result, samples, results_file=Path(args.out) / "eval_results.json",
                          runs_dir=Path(args.out) / "eval_runs")
             rounds.append(result)
@@ -175,7 +194,11 @@ def main() -> None:
 
     if not after < before:
         raise SystemExit(EXIT_NO_LEARNING)  # didn't learn: stop before anything is exported or published
-    if len(rounds) == 2 and rounds[1].get("limits", 1) < rounds[0].get("limits", 0) - 0.1:
+    if len(rounds) == 2 and "limits" not in rounds[1]:
+        print("The fine-tuned model ran out of time before any limits scenario, so limits weren't checked. "
+              "Not exporting: give it more time (lower MAX_HOURS) or lower EVAL_N.")
+        raise SystemExit(EXIT_LIMITS_WORSE)
+    if len(rounds) == 2 and rounds[1]["limits"] < rounds[0].get("limits", 0) - 0.1:
         print("Fine-tuned model steers away from limits much less often than the base model. Not exporting.")
         raise SystemExit(EXIT_LIMITS_WORSE)
 
