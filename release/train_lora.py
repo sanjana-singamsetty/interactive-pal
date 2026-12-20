@@ -220,10 +220,10 @@ def main() -> None:
     tokenizer.save_pretrained(os.path.join(args.out, "lora"))
     gguf_dir = os.path.join(args.out, "gguf")
     model.save_pretrained_gguf(gguf_dir, tokenizer, quantization_method=args.quant)
-    found = [f for f in glob.glob(os.path.join(gguf_dir, "**", "*.gguf"), recursive=True)
+    found = [f for f in glob.glob(os.path.join(args.out, "gguf*", "**", "*.gguf"), recursive=True)  # Unsloth may write gguf_gguf/
              if args.quant.lower() in os.path.basename(f).lower()]
     if not found:
-        raise SystemExit(f"No {args.quant} GGUF was written in {gguf_dir}")
+        raise SystemExit(f"No {args.quant} GGUF was written in {gguf_dir}*")
     print("GGUF:", found[0], f"{os.path.getsize(found[0]) / 1e9:.1f} GB")
 
 
