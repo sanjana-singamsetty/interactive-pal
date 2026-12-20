@@ -255,7 +255,12 @@ Upload both files when the cell below asks (you can pick both at once). Skip a f
 code("""
 OWN_FILES = {"boundary": "boundary_examples.jsonl", "modes": "mode_examples.jsonl"}
 missing = [f for f in OWN_FILES.values() if not os.path.exists(f)]
-if missing:
+# Only ask for an upload in an interactive Colab session. On Kaggle (and when the release notebook runs this one
+# headless) nobody can answer, so files.upload() would wait forever.
+headless = "KAGGLE_KERNEL_RUN_TYPE" in os.environ or os.environ.get("PAL_NO_UPLOAD")
+if missing and headless:
+    print("Not found, building without:", " and ".join(missing))
+elif missing:
     try:
         from google.colab import files
         print("Upload", " and ".join(missing), "(or cancel to skip)")

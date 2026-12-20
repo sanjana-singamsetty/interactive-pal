@@ -107,6 +107,7 @@ else:
         else:
             print('WARNING: no', name, '- the model will learn less about limits and the app formats')
     os.environ['PAL_DATA_SCALE'] = str(DATA_SCALE)
+    os.environ['PAL_NO_UPLOAD'] = '1'  # headless: never wait for a Colab upload prompt
     r = subprocess.run(['jupyter', 'nbconvert', '--to', 'notebook', '--execute', '--ExecutePreprocessor.timeout=5400',
                         'prepare_dataset.ipynb', '--output', '/kaggle/working/prepare_dataset_run.ipynb'], cwd=work)
     assert r.returncode == 0, 'Building the data failed: see the error above (open prepare_dataset_run.ipynb in Output).'
