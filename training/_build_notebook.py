@@ -59,6 +59,9 @@ COUNTS = {                       # examples per source (upper bounds)
     "creative_multiturn": 1000,
     "persona_chat": 300,
 }
+# PAL_DATA_SCALE (set by the Kaggle notebook) shrinks the public sources for a faster run; your own examples stay whole.
+_scale = float(__import__("os").environ.get("PAL_DATA_SCALE", "1"))
+COUNTS = {k: max(1, round(v * _scale)) for k, v in COUNTS.items()}
 MAX_MATURE_FRACTION = 0.15       # cap on adult-rated examples from public data
 VAL_FRACTION = 0.05
 USE_LLAMA_GUARD = False          # needs a GPU runtime and access to meta-llama/Llama-Guard-3-1B

@@ -49,8 +49,12 @@ import time; T0 = time.time()                         # the clock starts here: k
 TOTAL_HOURS = 11.0                                    # whole run, export included (Kaggle stops at 12 h)
 PUBLIC = False                                        # True: model, dataset and Space are public
 BASE = "huihui-ai/Huihui-Qwen3.5-9B-abliterated"      # the model the app uses, before fine-tuning
-MAX_HOURS = 6.0                                       # most training can take; less if setup ran long
-EVAL_N = 10                                           # harness scenarios per task; fewer if time runs short
+# Small by default so a run takes about 4 to 5 hours. For a bigger run: DATA_SCALE 1, TRAIN_LIMIT 0, MAX_HOURS 6, EVAL_N 10.
+DATA_SCALE = 0.35                                     # share of the public data to build (~2,200 of ~6,300 examples)
+TRAIN_LIMIT = 1500                                    # most training examples (your own ones are kept first); 0 = all
+VAL_LIMIT = 60                                        # validation examples scored before, during and after training
+MAX_HOURS = 2.0                                       # most training can take; less if setup ran long
+EVAL_N = 4                                            # harness scenarios per task; fewer if time runs short
 EPOCHS = 1
 BRANCH = "release-hugging-face"                       # code branch; falls back to main if it's gone""")
 
@@ -86,8 +90,8 @@ code("""!pip install -q --upgrade unsloth "huggingface_hub>=0.30" nbconvert nbfo
 import unsloth, torch; print('unsloth', unsloth.__version__, '| torch', torch.__version__)""")
 
 md("""## 2. Training data
-Uses an attached `pal_data` if there is one. Otherwise it runs `training/prepare_dataset.ipynb` here (about 30
-minutes, mostly streaming Project Gutenberg) with your own boundary and mode examples.""")
+Uses an attached `pal_data` if there is one. Otherwise it runs `training/prepare_dataset.ipynb` here (about 15
+minutes at the default `DATA_SCALE`, mostly streaming Project Gutenberg) with your own boundary and mode examples.""")
 code("""DATA = os.path.join(CODE, 'pal_data')
 ready = glob.glob('/kaggle/input/**/train.jsonl', recursive=True)
 if ready:
@@ -102,6 +106,7 @@ else:
             shutil.copy(hits[0], os.path.join(work, name)); print('found', hits[0])
         else:
             print('WARNING: no', name, '- the model will learn less about limits and the app formats')
+    os.environ['PAL_DATA_SCALE'] = str(DATA_SCALE)
     r = subprocess.run(['jupyter', 'nbconvert', '--to', 'notebook', '--execute', '--ExecutePreprocessor.timeout=5400',
                         'prepare_dataset.ipynb', '--output', '/kaggle/working/prepare_dataset_run.ipynb'], cwd=work)
     assert r.returncode == 0, 'Building the data failed: see the error above (open prepare_dataset_run.ipynb in Output).'
@@ -118,6 +123,7 @@ much less often than the base model (exit 11). Nothing is published then.""")
 code("""OUT = '/tmp/pal-model'
 cmd = [sys.executable, 'release/train_lora.py', '--base', BASE, '--data', DATA, '--out', OUT,
        '--max-hours', str(MAX_HOURS), '--eval-n', str(EVAL_N), '--epochs', str(EPOCHS),
+       '--train-limit', str(TRAIN_LIMIT), '--val-limit', str(VAL_LIMIT), '--eval-minutes', '75',
        '--deadline', str(T0 + TOTAL_HOURS * 3600)]
 print(f'{(time.time() - T0) / 60:.0f} min used before training')
 p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

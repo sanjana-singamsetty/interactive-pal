@@ -73,6 +73,9 @@ def main() -> None:
     ap.add_argument("--max-hours", type=float, default=7.0,
                     help="stop training after this long, leaving time for the GGUF export (Kaggle stops at 12 h)")
     ap.add_argument("--val-limit", type=int, default=200, help="validation examples to score")
+    ap.add_argument("--train-limit", type=int, default=0,
+                    help="train on at most this many examples (your own boundary and mode examples are kept "
+                         "first); 0 uses all")
     ap.add_argument("--quant", default="q4_k_m")
     ap.add_argument("--eval-n", type=int, default=10,
                     help="harness scenarios per task (story, texting, limits); 0 skips the harness")
@@ -112,6 +115,16 @@ def main() -> None:
 
     ds = load_dataset("json", data_files={"train": f"{args.data}/train.jsonl",
                                           "validation": f"{args.data}/val.jsonl"})
+    if args.train_limit and len(ds["train"]) > args.train_limit:
+        own = [i for i, s in enumerate(ds["train"]["source"]) if s in ("boundary", "modes")] \
+            if "source" in ds["train"].column_names else []
+        own_set = set(own)
+        rest = [i for i in range(len(ds["train"])) if i not in own_set]
+        import random
+        random.Random(7).shuffle(rest)
+        keep = sorted((own + rest)[:args.train_limit])
+        ds["train"] = ds["train"].select(keep)
+        print(f"training on {len(keep)} examples ({min(len(own), len(keep))} of your own)")
     ds = ds.map(lambda ex: {"text": to_text(tokenizer, ex["messages"])},
                 remove_columns=ds["train"].column_names)
     val = ds["validation"].select(range(min(args.val_limit, len(ds["validation"]))))
@@ -130,7 +143,7 @@ def main() -> None:
             gradient_accumulation_steps=args.grad_accum, num_train_epochs=args.epochs,
             learning_rate=args.lr, lr_scheduler_type="cosine", warmup_ratio=0.03, weight_decay=0.01,
             optim="adamw_8bit", fp16=not bf16, bf16=bf16, logging_steps=10,
-            eval_strategy="steps", eval_steps=100, save_strategy="steps", save_steps=100, save_total_limit=2,
+            eval_strategy="steps", eval_steps=50, save_strategy="steps", save_steps=50, save_total_limit=2,
             load_best_model_at_end=True, metric_for_best_model="eval_loss", greater_is_better=False,
             output_dir=os.path.join(args.out, "checkpoints"), report_to="none", seed=7),
         {"max_seq_length": "max_length", "eval_strategy": "evaluation_strategy"}))
