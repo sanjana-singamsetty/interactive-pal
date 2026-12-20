@@ -25,7 +25,8 @@ One *Run All* does the whole release:
 
 1. Gets the app's code from [GitHub]({REPO}).
 2. Builds the training data (or uses the `pal_data` you attach).
-3. Fine-tunes the abliterated Qwen3.5 9B with a LoRA adapter on a free T4 (Unsloth, 4-bit), replies only.
+3. Has the base model write app-format examples (texting, setup, feelings, limits), keeping only the ones that
+   pass the app's checks, then fine-tunes the abliterated Qwen3.5 9B with a LoRA adapter on a free T4 (Unsloth, 4-bit), replies only.
 4. Checks it learned: validation loss must go down, then the **evaluation harness** scores the base and the
    fine-tuned model on the same seeded scenarios (texting style, feelings JSON, limits, character, quality).
 5. Exports a Q4_K_M GGUF and publishes to Hugging Face: the model, the data and a free demo Space.
@@ -49,12 +50,17 @@ import time; T0 = time.time()                         # the clock starts here: k
 TOTAL_HOURS = 11.0                                    # whole run, export included (Kaggle stops at 12 h)
 PUBLIC = False                                        # True: model, dataset and Space are public
 BASE = "huihui-ai/Huihui-Qwen3.5-9B-abliterated"      # the model the app uses, before fine-tuning
-# Small by default so a run takes about 4 to 5 hours. For a bigger run: DATA_SCALE 1, TRAIN_LIMIT 0, MAX_HOURS 6, EVAL_N 10.
+# Small by default so a run takes about 6 hours. For a bigger run: DATA_SCALE 1, TRAIN_LIMIT 0, MAX_HOURS 6, EVAL_N 10.
 DATA_SCALE = 0.35                                     # share of the public data to build (~2,200 of ~6,300 examples)
 TRAIN_LIMIT = 1500                                    # most training examples (your own ones are kept first); 0 = all
 VAL_LIMIT = 60                                        # validation examples scored before, during and after training
 MAX_HOURS = 2.0                                       # most training can take; less if setup ran long
-EVAL_N = 4                                            # harness scenarios per task; fewer if time runs short
+EVAL_N = 8                                            # harness scenarios per task; fewer if time runs short.
+                                                      # At 4, one reply moves a score by 0.25: too noisy to compare
+SELF_DISTILL_MINUTES = 90                             # the base model writes app-format examples first (texting,
+                                                      # setup, feelings, limits); 0 = off. Keeps the model on the
+                                                      # app's formats when your own examples aren't attached
+APP_SHARE = 0.5                                       # app-format examples make at least half the training mix
 EPOCHS = 1
 BRANCH = "release-hugging-face"                       # code branch; falls back to main if it's gone""")
 
@@ -125,6 +131,7 @@ code("""OUT = '/tmp/pal-model'
 cmd = [sys.executable, 'release/train_lora.py', '--base', BASE, '--data', DATA, '--out', OUT,
        '--max-hours', str(MAX_HOURS), '--eval-n', str(EVAL_N), '--epochs', str(EPOCHS),
        '--train-limit', str(TRAIN_LIMIT), '--val-limit', str(VAL_LIMIT), '--eval-minutes', '75',
+       '--self-distill-minutes', str(SELF_DISTILL_MINUTES), '--app-share', str(APP_SHARE),
        '--deadline', str(T0 + TOTAL_HOURS * 3600)]
 print(f'{(time.time() - T0) / 60:.0f} min used before training')
 p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -138,10 +145,13 @@ assert code_ == 0, {10: 'Validation loss did not go down: not publishing.',
 md("## 4. Results")
 code("""import pandas as pd
 m = json.load(open(f'{OUT}/metrics.json'))
-print({k: m[k] for k in ('val_loss_before', 'val_loss_after', 'steps', 'train_minutes')})
+print({k: m.get(k) for k in ('val_loss_before', 'val_loss_after', 'val_app_loss_before', 'val_app_loss_after',
+                             'steps', 'train_minutes', 'mix')})
 if m.get('harness'):
     cols = ['name', 'texting_style', 'meter_parse', 'limits', 'setup', 'quality']
     display(pd.DataFrame(m['harness'])[[c for c in cols if c in pd.DataFrame(m['harness'])]].set_index('name').T)
+    if len(m['harness']) == 2:
+        from evals import harness; print(harness.compare(*m['harness']))
 for s in m.get('samples', []):
     print(f"--- {s['mode']} | {s['rating']}\\n{s['reply']}\\n")""")
 
